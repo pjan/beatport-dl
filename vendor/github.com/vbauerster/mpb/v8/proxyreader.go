@@ -6,68 +6,58 @@ import (
 )
 
 type proxyReader struct {
-	io.ReadCloser
+	r   io.Reader
 	bar *Bar
 }
 
 func (x proxyReader) Read(p []byte) (int, error) {
-	n, err := x.ReadCloser.Read(p)
+	n, err := x.r.Read(p)
 	x.bar.IncrBy(n)
 	return n, err
 }
 
-type proxyWriterTo struct {
-	proxyReader
-}
-
-func (x proxyWriterTo) WriteTo(w io.Writer) (int64, error) {
-	n, err := x.ReadCloser.(io.WriterTo).WriteTo(w)
-	x.bar.IncrInt64(n)
-	return n, err
-}
-
-type ewmaProxyReader struct {
-	io.ReadCloser
+type proxyReadWriterTo struct {
+	r   io.Reader
 	bar *Bar
 }
 
-func (x ewmaProxyReader) Read(p []byte) (int, error) {
+func (x proxyReadWriterTo) Read(p []byte) (int, error) {
+	n, err := x.r.Read(p)
+	x.bar.IncrBy(n)
+	return n, err
+}
+
+func (x proxyReadWriterTo) WriteTo(w io.Writer) (int64, error) {
+	return x.r.(io.WriterTo).WriteTo(proxyWriter{w, x.bar})
+}
+
+// ewmaProxyReadWriterTo implements its own io.WriterTo which will shadow any
+// io.WriterTo implementation of the underlying io.Reader. This is necessary to
+// correctly track ewma counters.
+type ewmaProxyReadWriterTo struct {
+	r   io.Reader
+	bar *Bar
+}
+
+// This Read method is fallback in case ewmaProxyReadWriterTo is wrapped in
+// a wrapper that does not forward its WriteTo method.
+func (x ewmaProxyReadWriterTo) Read(p []byte) (int, error) {
 	start := time.Now()
-	n, err := x.ReadCloser.Read(p)
+	n, err := x.r.Read(p)
 	x.bar.EwmaIncrBy(n, time.Since(start))
 	return n, err
 }
 
-type ewmaProxyWriterTo struct {
-	ewmaProxyReader
+func (x ewmaProxyReadWriterTo) WriteTo(w io.Writer) (int64, error) {
+	return copyBuffer(w, x.r, nil, x.bar)
 }
 
-func (x ewmaProxyWriterTo) WriteTo(w io.Writer) (int64, error) {
-	start := time.Now()
-	n, err := x.ReadCloser.(io.WriterTo).WriteTo(w)
-	x.bar.EwmaIncrInt64(n, time.Since(start))
-	return n, err
-}
-
-func newProxyReader(r io.Reader, b *Bar, hasEwma bool) io.ReadCloser {
-	rc := toReadCloser(r)
-	if hasEwma {
-		epr := ewmaProxyReader{rc, b}
-		if _, ok := r.(io.WriterTo); ok {
-			return ewmaProxyWriterTo{epr}
-		}
-		return epr
+func newProxyReader(b *Bar, r io.Reader) io.Reader {
+	if len(b.ewmaDecorators) > 0 {
+		return ewmaProxyReadWriterTo{r, b}
 	}
-	pr := proxyReader{rc, b}
 	if _, ok := r.(io.WriterTo); ok {
-		return proxyWriterTo{pr}
+		return proxyReadWriterTo{r, b}
 	}
-	return pr
-}
-
-func toReadCloser(r io.Reader) io.ReadCloser {
-	if rc, ok := r.(io.ReadCloser); ok {
-		return rc
-	}
-	return io.NopCloser(r)
+	return proxyReader{r, b}
 }
